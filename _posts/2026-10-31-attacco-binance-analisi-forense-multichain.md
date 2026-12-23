@@ -2,8 +2,10 @@
 title: "Furto da 6.3 miliardi in Binance: Anatomia di un furto multichain"
 date: 2026-10-31 08:00:00 +0100
 description: "Analisi tecnica delle transazioni, delle autorizzazioni EIP-7702 e dei limiti delle evidenze pubbliche sul furto da 6,3 miliardi di dollari."
+categories: [sicurezza, blockchain]
 tags: [sicurezza, blockchain, ethereum, bitcoin, binance, analisi-forense]
-article_style: true
+permalink: /articoli/attacco-binance-analisi-forense-multichain/
+template: report
 ---
 
 <section class="binance-status" aria-labelledby="binance-status-heading">

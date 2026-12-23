@@ -1,9 +1,11 @@
 /* Test comportamentali del banner PWA. Eseguibili con Node, senza dipendenze esterne. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import vm from 'node:vm';
 
-const source = fs.readFileSync('_site/assets/js/install-prompt.js', 'utf8');
+const buildDir = process.env.BUILD_DIR || 'dist';
+const source = fs.readFileSync(path.join(buildDir, 'assets/js/install-prompt.js'), 'utf8');
 const DAY = 24 * 60 * 60 * 1000;
 const KEY = 'appunti-install-dismiss-until';
 const uaMobile = 'Mozilla/5.0 (Linux; Android 16; Pixel 8) AppleWebKit Chrome/140 Mobile Safari/537.36';

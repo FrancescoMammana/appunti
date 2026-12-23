@@ -1,13 +1,12 @@
 ---
-article_layout: true
+template: article
 title: "OpenCode da smartphone: guida pratica con VPS Linux e Android"
 date: 2026-11-12 18:00:00 +0100
 description: "Configurare OpenCode su una VPS Linux e usarlo da Android: comandi, Tailscale, GitHub, systemd, sicurezza e verifiche."
 categories: [guide, ai-coding]
 tags: [opencode, android, linux, github, tailscale, coding-agent]
+permalink: /articoli/opencode-da-smartphone/
 ---
-
-# OpenCode da Android con una VPS Linux
 
 **Obiettivo:** scrivere richieste, esaminare modifiche, eseguire test e lavorare su repository Git da Android, lasciando compilazione e strumenti di sviluppo su una VPS Linux.
 

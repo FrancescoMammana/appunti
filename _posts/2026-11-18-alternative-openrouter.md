@@ -1,5 +1,5 @@
 ---
-article_style: true
+template: report
 title: "Le migliori alternative a OpenRouter (2026): prezzi, abbonamenti e modelli gratis"
 date: 2026-11-18 00:20:00 +0100
 description: "Confronto aggiornato dei router LLM tipo OpenRouter: quanto costano davvero, quali abbonamenti esistono e quali modelli gratuiti sono utilizzabili senza sorprese."

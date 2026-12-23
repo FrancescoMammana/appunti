@@ -6,7 +6,7 @@
   "description": "Ricerche, guide, idee e strumenti raccolti nel tempo.",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "dev": "node scripts/build.mjs && node server.js",
+    "dev": "node server.js",
     "start": "node server.js",
     "lint": "node --check scripts/build.mjs && node --check server.js"
   },

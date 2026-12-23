@@ -1,7 +1,9 @@
 name: Validate Appunti PWA
+
 on:
   pull_request:
   workflow_dispatch:
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -9,17 +11,42 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/jekyll-build-pages@v1
         with:
-          source: ./
-          destination: ./_site
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint scripts
+        run: npm run lint
+
+      - name: Build site for GitHub Pages deterministically
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export BASE_URL=/appunti
+          export SITE_URL=https://francescomammana.github.io
+          npm run build
+
       - name: Validate compiled service worker and app scripts
         run: |
-          node --check _site/sw.js
-          node --check _site/assets/js/pwa.js
-          node --check _site/assets/js/install-prompt.js
-          node --check _site/assets/js/ai-coding.js
+          node --check dist/sw.js
+          node --check dist/assets/js/pwa.js
+          node --check dist/assets/js/install-prompt.js
+          node --check dist/assets/js/ai-coding.js
+
       - name: Verify generated PWA and article layouts
+        env:
+          BUILD_DIR: dist
+          BASE_URL: /appunti
+          SITE_URL: https://francescomammana.github.io
         run: node .github/scripts/check-pwa.mjs
+
       - name: Test smartphone installation invitation
+        env:
+          BUILD_DIR: dist
         run: node .github/scripts/check-install-prompt.mjs

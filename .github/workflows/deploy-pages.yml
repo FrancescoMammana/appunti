@@ -1,0 +1,68 @@
+name: Deploy Appunti to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint scripts
+        run: npm run lint
+
+      - name: Build site deterministically for GitHub Pages
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export BASE_URL=/appunti
+          export SITE_URL=https://francescomammana.github.io
+          npm run build
+
+      - name: Verify generated PWA and article layouts
+        env:
+          BUILD_DIR: dist
+          BASE_URL: /appunti
+          SITE_URL: https://francescomammana.github.io
+        run: |
+          node --check dist/sw.js
+          node .github/scripts/check-pwa.mjs
+          node .github/scripts/check-install-prompt.mjs
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

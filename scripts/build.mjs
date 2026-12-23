@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import matter from 'gray-matter';
 import { marked } from 'marked';
 
 const ROOT = process.cwd();
 const OUT_DIR = path.join(ROOT, 'dist');
-const BASE_URL = (process.env.BASE_URL ?? '').replace(/\/+$/, '');
 
 const SITE = {
   title: 'Appunti',
@@ -14,16 +14,61 @@ const SITE = {
   timezone: 'Europe/Rome',
 };
 
+const ALLOWED_TEMPLATES = new Set(['article', 'report', 'custom']);
+const LEGACY_FRONT_MATTER_KEYS = ['layout', 'article_style', 'article_layout'];
+const RESERVED_ROUTES = new Set([
+  '/',
+  '/informazioni/',
+  '/offline/',
+  '/serie/ai-engineering/',
+]);
+const EXPLICIT_TZ_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+const PERMALINK_RE = /^\/[a-z0-9/_-]+\/$/;
+const SERIES_ID_RE = /^[a-z0-9-]+$/;
+
 marked.setOptions({
   gfm: true,
   breaks: false,
 });
 
-function withBase(urlPath) {
-  const clean = urlPath.startsWith('/') ? urlPath : `/${urlPath}`;
-  if (!BASE_URL) return clean;
-  if (clean === '/') return `${BASE_URL}/`;
-  return `${BASE_URL}${clean}`;
+function resolveBaseUrl() {
+  const raw = (process.env.BASE_URL ?? '').trim();
+  if (!raw || raw === '/') return '';
+  const withLead = raw.startsWith('/') ? raw : `/${raw}`;
+  return withLead.replace(/\/+$/, '');
+}
+
+function resolveSiteUrl() {
+  const raw = (process.env.SITE_URL ?? '').trim();
+  if (!raw) return '';
+  if (!/^https?:\/\//i.test(raw)) {
+    throw new Error(`SITE_URL deve iniziare con http:// o https:// (ricevuto: "${raw}")`);
+  }
+  return raw.replace(/\/+$/, '');
+}
+
+export function resolveBuildDate() {
+  const raw = (process.env.SOURCE_DATE_EPOCH ?? '').trim();
+  if (!raw) return new Date();
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `SOURCE_DATE_EPOCH deve essere un timestamp Unix intero in secondi (ricevuto: "${raw}")`
+    );
+  }
+  const date = new Date(Number(raw) * 1000);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error(`SOURCE_DATE_EPOCH non valido: "${raw}"`);
+  }
+  return date;
+}
+
+function createBaseHelper(baseUrl) {
+  return (urlPath) => {
+    const clean = urlPath.startsWith('/') ? urlPath : `/${urlPath}`;
+    if (!baseUrl) return clean;
+    if (clean === '/') return `${baseUrl}/`;
+    return `${baseUrl}${clean}`;
+  };
 }
 
 function escapeHtml(value = '') {
@@ -47,20 +92,44 @@ function truncate(value = '', max = 220) {
   return value.slice(0, max - 3).trimEnd() + '...';
 }
 
-function ensureTrailingSlash(p) {
-  const withLead = p.startsWith('/') ? p : `/${p}`;
-  return withLead.endsWith('/') ? withLead : `${withLead}/`;
+function stripCodeBlocks(source, ext) {
+  let cleaned = source;
+  if (ext === 'md') {
+    cleaned = cleaned.replace(/```[\s\S]*?```/g, '');
+    cleaned = cleaned.replace(/~~~[\s\S]*?~~~/g, '');
+    cleaned = cleaned.replace(/`[^`\n]+`/g, '');
+  } else {
+    cleaned = cleaned.replace(/<pre\b[\s\S]*?<\/pre>/gi, '');
+    cleaned = cleaned.replace(/<code\b[\s\S]*?<\/code>/gi, '');
+  }
+  return cleaned;
 }
 
-function parseDate(rawDate, fallbackYmd) {
-  if (rawDate instanceof Date && !Number.isNaN(rawDate.getTime())) {
-    return rawDate;
+function extractRawDateLine(rawFile) {
+  const fmMatch = rawFile.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) return null;
+  const dateMatch = fmMatch[1].match(/^date:\s*(.+?)\s*$/m);
+  if (!dateMatch) return null;
+  return dateMatch[1].replace(/^['"]|['"]$/g, '').trim();
+}
+
+function parseExplicitDate(rawDateValue, rawDateLine, filename) {
+  if (!rawDateLine) {
+    throw new Error(`[${filename}] Campo obbligatorio "date" mancante nel front matter.`);
   }
-  if (typeof rawDate === 'string' && rawDate.trim()) {
-    const parsed = new Date(rawDate.trim());
-    if (!Number.isNaN(parsed.getTime())) return parsed;
+  if (!EXPLICIT_TZ_RE.test(rawDateLine)) {
+    throw new Error(
+      `[${filename}] Il campo "date" deve includere un fuso orario esplicito (es. "+01:00", "+0100" o "Z"). Trovato: "${rawDateLine}"`
+    );
   }
-  return new Date(`${fallbackYmd}T00:00:00+01:00`);
+  const date =
+    rawDateValue instanceof Date && !Number.isNaN(rawDateValue.getTime())
+      ? rawDateValue
+      : new Date(rawDateLine);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error(`[${filename}] Data non valida: "${rawDateLine}"`);
+  }
+  return date;
 }
 
 function formatDateIt(date) {
@@ -85,7 +154,14 @@ function formatDateIso(date) {
   return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
-function formatVersion(date = new Date()) {
+function formatYear(date) {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: SITE.timezone,
+    year: 'numeric',
+  }).format(date);
+}
+
+function formatVersion(date) {
   const pad = (n) => String(n).padStart(2, '0');
   return [
     date.getUTCFullYear(),
@@ -97,6 +173,167 @@ function formatVersion(date = new Date()) {
   ].join('');
 }
 
+function assertNonEmptyString(value, field, filename, errors) {
+  if (typeof value !== 'string' || !value.trim()) {
+    errors.push(`[${filename}] Campo obbligatorio "${field}" mancante o vuoto.`);
+    return false;
+  }
+  return true;
+}
+
+function assertStringArray(value, field, filename, errors, { allowEmpty = false } = {}) {
+  if (!Array.isArray(value)) {
+    errors.push(`[${filename}] Campo "${field}" deve essere un array di stringhe.`);
+    return false;
+  }
+  if (!allowEmpty && value.length === 0) {
+    errors.push(`[${filename}] Campo "${field}" non può essere vuoto.`);
+    return false;
+  }
+  if (value.some((item) => typeof item !== 'string' || !item.trim())) {
+    errors.push(`[${filename}] Tutti gli elementi di "${field}" devono essere stringhe non vuote.`);
+    return false;
+  }
+  return true;
+}
+
+function validateAssetList(list, field, filename, errors) {
+  if (list === undefined) return;
+  if (!assertStringArray(list, field, filename, errors, { allowEmpty: true })) return;
+  for (const assetPath of list) {
+    if (!assetPath.startsWith('/assets/')) {
+      errors.push(`[${filename}] "${field}" deve puntare a un percorso sotto /assets/ (trovato: "${assetPath}").`);
+      continue;
+    }
+    const diskPath = path.join(ROOT, assetPath.slice(1));
+    if (!fs.existsSync(diskPath)) {
+      errors.push(`[${filename}] Risorsa dichiarata in "${field}" non trovata su disco: "${assetPath}".`);
+    }
+  }
+}
+
+function validatePostContent(rawBody, ext, template, filename, errors) {
+  const withoutCode = stripCodeBlocks(rawBody, ext);
+
+  if (/<!doctype\b|<\/?(?:html|head|body)\b/i.test(withoutCode)) {
+    errors.push(
+      `[${filename}] Il corpo dell'articolo non deve contenere <!doctype>, <html>, <head> o <body>.`
+    );
+  }
+  if (/\{\{|\{%/.test(withoutCode)) {
+    errors.push(
+      `[${filename}] Rilevata sintassi Liquid non supportata ("{{" o "{%") nel corpo dell'articolo.`
+    );
+  }
+
+  const mdH1Matches = ext === 'md' ? withoutCode.match(/^#\s+.+$/gm) || [] : [];
+  const htmlH1Matches = withoutCode.match(/<h1\b[^>]*>/gi) || [];
+  const h1Count = mdH1Matches.length + htmlH1Matches.length;
+
+  if (template === 'custom') {
+    if (h1Count !== 1) {
+      errors.push(
+        `[${filename}] Un articolo con template "custom" deve contenere esattamente un <h1> nel corpo (trovati: ${h1Count}).`
+      );
+    }
+  } else if (h1Count > 0) {
+    errors.push(
+      `[${filename}] Il layout genera già l'<h1> dal campo "title": rimuovi i titoli <h1>/"# " duplicati dal corpo (trovati: ${h1Count}).`
+    );
+  }
+}
+
+function validatePost(data, rawFile, rawBody, filename, ext, seenPermalinks, seenSeriesOrders) {
+  const errors = [];
+
+  for (const legacyKey of LEGACY_FRONT_MATTER_KEYS) {
+    if (legacyKey in data) {
+      errors.push(
+        `[${filename}] Campo legacy "${legacyKey}" non più supportato: usa "template: article | report | custom".`
+      );
+    }
+  }
+
+  assertNonEmptyString(data.title, 'title', filename, errors);
+  assertNonEmptyString(data.description, 'description', filename, errors);
+  assertStringArray(data.categories, 'categories', filename, errors);
+  assertStringArray(data.tags, 'tags', filename, errors);
+
+  let date = null;
+  try {
+    date = parseExplicitDate(data.date, extractRawDateLine(rawFile), filename);
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  if (assertNonEmptyString(data.permalink, 'permalink', filename, errors)) {
+    if (!PERMALINK_RE.test(data.permalink) || data.permalink.includes('..')) {
+      errors.push(
+        `[${filename}] Campo "permalink" non valido ("${data.permalink}"): deve iniziare e finire con "/" e usare solo caratteri [a-z0-9/_-].`
+      );
+    } else if (RESERVED_ROUTES.has(data.permalink)) {
+      errors.push(`[${filename}] Campo "permalink" in conflitto con una rotta riservata: "${data.permalink}".`);
+    } else if (seenPermalinks.has(data.permalink)) {
+      errors.push(
+        `[${filename}] Campo "permalink" duplicato ("${data.permalink}", già usato in ${seenPermalinks.get(data.permalink)}).`
+      );
+    } else {
+      seenPermalinks.set(data.permalink, filename);
+    }
+  }
+
+  if (!ALLOWED_TEMPLATES.has(data.template)) {
+    errors.push(
+      `[${filename}] Campo "template" obbligatorio e valido ("article", "report" o "custom"). Trovato: ${JSON.stringify(data.template)}.`
+    );
+  }
+
+  if (data.wide_layout !== undefined && typeof data.wide_layout !== 'boolean') {
+    errors.push(`[${filename}] Campo "wide_layout" deve essere booleano.`);
+  }
+
+  validateAssetList(data.extra_css, 'extra_css', filename, errors);
+  validateAssetList(data.extra_js, 'extra_js', filename, errors);
+
+  const hasSeriesId = data.series_id !== undefined;
+  const hasOtherSeriesFields =
+    data.series_label !== undefined ||
+    data.series_order !== undefined ||
+    data.series_chapter !== undefined;
+
+  if (hasSeriesId) {
+    if (assertNonEmptyString(data.series_id, 'series_id', filename, errors)) {
+      if (!SERIES_ID_RE.test(data.series_id)) {
+        errors.push(`[${filename}] Campo "series_id" non valido: "${data.series_id}".`);
+      }
+    }
+    assertNonEmptyString(data.series_label, 'series_label', filename, errors);
+    assertNonEmptyString(data.series_chapter, 'series_chapter', filename, errors);
+    if (!Number.isInteger(data.series_order) || data.series_order < 1) {
+      errors.push(
+        `[${filename}] Campo "series_order" deve essere un intero >= 1 (trovato: ${JSON.stringify(data.series_order)}).`
+      );
+    } else {
+      const orderKey = `${data.series_id}:${data.series_order}`;
+      if (seenSeriesOrders.has(orderKey)) {
+        errors.push(
+          `[${filename}] "series_order" ${data.series_order} duplicato nella serie "${data.series_id}" (già usato in ${seenSeriesOrders.get(orderKey)}).`
+        );
+      } else {
+        seenSeriesOrders.set(orderKey, filename);
+      }
+    }
+  } else if (hasOtherSeriesFields) {
+    errors.push(
+      `[${filename}] Campi "series_label"/"series_order"/"series_chapter" presenti senza "series_id".`
+    );
+  }
+
+  validatePostContent(rawBody, ext, data.template, filename, errors);
+
+  return { errors, date };
+}
+
 function writeRouteHtml(route, html) {
   const normalized = route.replace(/^\/+|\/+$/g, '');
   const targetDir = normalized ? path.join(OUT_DIR, normalized) : OUT_DIR;
@@ -104,12 +341,15 @@ function writeRouteHtml(route, html) {
   fs.writeFileSync(path.join(targetDir, 'index.html'), html, 'utf8');
 }
 
-function renderLayout(page, content, posts) {
+function renderLayout(page, content, posts, { withBase, siteUrl, buildDate }) {
   const description = page.description || SITE.description;
-  const titleText = page.title ? `${escapeHtml(page.title)} | ${escapeHtml(SITE.title)}` : escapeHtml(SITE.title);
+  const titleText = page.title
+    ? `${escapeHtml(page.title)} | ${escapeHtml(SITE.title)}`
+    : escapeHtml(SITE.title);
   const extraCss = Array.isArray(page.extra_css) ? page.extra_css : [];
   const extraJs = Array.isArray(page.extra_js) ? page.extra_js : [];
-  const year = new Date().getFullYear();
+  const year = formatYear(buildDate);
+  const canonicalHref = siteUrl && page.url ? `${siteUrl}${withBase(page.url)}` : '';
 
   let mainInner = '';
   if (page.series_id) {
@@ -122,7 +362,7 @@ function renderLayout(page, content, posts) {
     mainInner = `<article class="prose series-article">
       <a class="series-back" href="${withBase('/serie/ai-engineering/')}">← Indice della serie</a>
       <div class="chapter-meta">
-        <span>Serie · ${escapeHtml(page.series_label || '')}</span>
+        <span>Serie · ${escapeHtml(page.series_label)}</span>
         <span>Capitolo ${page.series_order} di ${chapters.length}</span>
       </div>
       <nav class="series-progress" aria-label="Capitoli della serie">
@@ -135,9 +375,9 @@ function renderLayout(page, content, posts) {
           )
           .join('\n        ')}
       </nav>
-      <div class="post-meta"><time datetime="${formatDateIso(page.date)}">${formatDateIt(page.date)}</time> · <span>${escapeHtml(page.series_chapter || '')}</span></div>
+      <div class="post-meta"><time datetime="${formatDateIso(page.date)}">${formatDateIt(page.date)}</time> · <span>${escapeHtml(page.series_chapter)}</span></div>
       <h1>${escapeHtml(page.title)}</h1>
-      ${page.description ? `<p class="summary">${escapeHtml(page.description)}</p>` : ''}
+      <p class="summary">${escapeHtml(page.description)}</p>
       <div class="series-content">${content}</div>
       <nav class="chapter-navigation" aria-label="Capitoli precedente e successivo">
         ${
@@ -165,11 +405,11 @@ function renderLayout(page, content, posts) {
         </ol>
       </details>
     </article>`;
-  } else if (page.layout === 'post' || page.article_style || page.article_layout) {
-    mainInner = `<article class="prose${page.article_style ? ' binance-report' : ''}">
-      <div class="post-meta"><time>${formatDateIt(page.date)}</time></div>
+  } else if (page.template === 'article' || page.template === 'report') {
+    mainInner = `<article class="prose${page.template === 'report' ? ' binance-report' : ''}">
+      <div class="post-meta"><time datetime="${formatDateIso(page.date)}">${formatDateIt(page.date)}</time></div>
       <h1>${escapeHtml(page.title)}</h1>
-      ${page.description ? `<p class="summary">${escapeHtml(page.description)}</p>` : ''}
+      <p class="summary">${escapeHtml(page.description)}</p>
       ${content}
     </article>`;
   } else {
@@ -183,7 +423,7 @@ function renderLayout(page, content, posts) {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="${escapeHtml(description)}">
   <title>${titleText}</title>
-  <link rel="icon" type="image/svg+xml" data-theme-icon data-dark-src="${withBase('/assets/icons/favicon.svg')}" data-light-src="${withBase('/assets/icons/favicon-light.svg')}" href="${withBase('/assets/icons/favicon.svg')}">
+  ${canonicalHref ? `<link rel="canonical" href="${escapeHtml(canonicalHref)}">\n  ` : ''}<link rel="icon" type="image/svg+xml" data-theme-icon data-dark-src="${withBase('/assets/icons/favicon.svg')}" data-light-src="${withBase('/assets/icons/favicon-light.svg')}" href="${withBase('/assets/icons/favicon.svg')}">
   <meta name="theme-color" content="#0c1422">
   <script src="${withBase('/assets/js/theme.js')}"></script>
   <link rel="stylesheet" href="${withBase('/assets/css/theme.css')}">
@@ -237,55 +477,80 @@ function renderLayout(page, content, posts) {
 `;
 }
 
-function loadPosts() {
+function loadPosts(buildDate) {
   const postsDir = path.join(ROOT, '_posts');
-  const now = Date.now();
   const files = fs
     .readdirSync(postsDir)
     .filter((f) => /\.(md|html)$/i.test(f))
     .sort();
 
+  const seenPermalinks = new Map();
+  const seenSeriesOrders = new Map();
+  const allErrors = [];
   const posts = [];
+
   for (const filename of files) {
     const match = filename.match(/^(\d{4}-\d{2}-\d{2})-(.+)\.(md|html)$/i);
-    if (!match) continue;
-    const [, ymd, slug, ext] = match;
+    if (!match) {
+      allErrors.push(
+        `[${filename}] Nome file non valido: deve seguire il formato YYYY-MM-DD-slug.{md|html}.`
+      );
+      continue;
+    }
+    const [, , slug, rawExt] = match;
+    const ext = rawExt.toLowerCase();
     const fullPath = path.join(postsDir, filename);
     const raw = fs.readFileSync(fullPath, 'utf8');
     const parsed = matter(raw);
     const data = parsed.data || {};
-    const date = parseDate(data.date, ymd);
 
-    // Match _config.yml future: false
-    if (date.getTime() > now) continue;
+    const { errors, date } = validatePost(
+      data,
+      raw,
+      parsed.content,
+      filename,
+      ext,
+      seenPermalinks,
+      seenSeriesOrders
+    );
+    if (errors.length > 0) {
+      allErrors.push(...errors);
+      continue;
+    }
 
-    const url = ensureTrailingSlash(data.permalink || `/articoli/${slug}/`);
-    const htmlContent =
-      ext.toLowerCase() === 'md' ? marked.parse(parsed.content) : parsed.content;
+    // Filter out future posts deterministically relative to buildDate
+    if (date.getTime() > buildDate.getTime()) {
+      console.log(`Skipping future post relative to buildDate: ${filename}`);
+      continue;
+    }
 
-    const categories = Array.isArray(data.categories)
-      ? data.categories
-      : data.categories
-      ? [data.categories]
-      : [];
+    const htmlContent = ext === 'md' ? marked.parse(parsed.content) : parsed.content;
 
     posts.push({
       ...data,
       date,
-      url,
+      url: data.permalink,
       slug,
-      categories,
       content: htmlContent,
       excerpt: truncate(stripHtml(htmlContent), 220),
     });
   }
 
-  // Sort newest first, matching Jekyll site.posts
-  posts.sort((a, b) => b.date.getTime() - a.date.getTime());
+  if (allErrors.length > 0) {
+    throw new Error(`Validazione articoli fallita:\n- ${allErrors.join('\n- ')}`);
+  }
+
+  // Deterministic ordering: newest first, tie-break by permalink ascending
+  posts.sort((a, b) => {
+    const delta = b.date.getTime() - a.date.getTime();
+    if (delta !== 0) return delta;
+    return a.url.localeCompare(b.url);
+  });
   return posts;
 }
 
-function buildHome(posts) {
+function buildHome(posts, ctx) {
+  const { withBase } = ctx;
   const aiChapters = posts
     .filter((p) => p.series_id === 'ai-engineering')
     .sort((a, b) => a.series_order - b.series_order);
@@ -334,14 +599,16 @@ ${seriesSection}
 </section>`;
 
   const html = renderLayout(
-    { title: 'Appunti — Ricerche e guide', description: SITE.description },
+    { title: 'Appunti — Ricerche e guide', description: SITE.description, url: '/' },
     content,
-    posts
+    posts,
+    ctx
   );
   writeRouteHtml('/', html);
 }
 
-function buildSeriesPage(posts) {
+function buildSeriesPage(posts, ctx) {
+  const { withBase } = ctx;
   const chapters = posts
     .filter((p) => p.series_id === 'ai-engineering')
     .sort((a, b) => a.series_order - b.series_order);
@@ -365,7 +632,7 @@ function buildSeriesPage(posts) {
       (chapter) => `<li class="series-toc-item">
       <a href="${withBase(chapter.url)}">
         <span class="toc-number">${String(chapter.series_order).padStart(2, '0')}</span>
-        <span class="toc-body"><strong>${escapeHtml(chapter.series_chapter)}</strong><small>${escapeHtml(chapter.description || '')}</small></span>
+        <span class="toc-body"><strong>${escapeHtml(chapter.series_chapter)}</strong><small>${escapeHtml(chapter.description)}</small></span>
         <span class="toc-arrow" aria-hidden="true">↗</span>
       </a>
     </li>`
@@ -384,24 +651,29 @@ function buildSeriesPage(posts) {
       title: 'Da Vibe Coder ad AI Engineer — Serie completa',
       description:
         'Sette articoli per passare dai prompt isolati a un processo di sviluppo affidabile con coding agent, GitHub, CI/CD e Software Factory.',
+      url: '/serie/ai-engineering/',
     },
     content,
-    posts
+    posts,
+    ctx
   );
   writeRouteHtml('/serie/ai-engineering/', html);
 }
 
-function buildInfoPage(posts) {
-  const content = `<section class="prose"><h1>Informazioni</h1><p>Appunti è una raccolta in continuo aggiornamento di ricerche, guide tecniche, confronti e strumenti statici.</p><p>Gli articoli vengono pubblicati su GitHub e distribuiti gratuitamente con GitHub Pages.</p><p><a href="${withBase('/')}">← Torna agli articoli</a></p></section>`;
+function buildInfoPage(posts, ctx) {
+  const { withBase } = ctx;
+  const content = `<section class="prose"><h1>Informazioni</h1><p>Appunti è una raccolta in continuo aggiornamento di ricerche, guide tecniche, confronti e strumenti statici.</p><p>Gli articoli sono generati in modo deterministico con Node.js e pubblicati su GitHub Pages tramite GitHub Actions.</p><p><a href="${withBase('/')}">← Torna agli articoli</a></p></section>`;
   const html = renderLayout(
-    { title: 'Informazioni', description: SITE.description },
+    { title: 'Informazioni', description: SITE.description, url: '/informazioni/' },
     content,
-    posts
+    posts,
+    ctx
   );
   writeRouteHtml('/informazioni/', html);
 }
 
-function buildOfflinePage(posts) {
+function buildOfflinePage(posts, ctx) {
+  const { withBase } = ctx;
   const content = `<section class="prose offline-page">
   <div class="eyebrow">APPUNTI · LETTURA OFFLINE</div>
   <h1>Non sei connesso.</h1>
@@ -413,26 +685,26 @@ function buildOfflinePage(posts) {
     {
       title: 'Modalità offline — Appunti',
       description: 'Sei offline: puoi consultare gli articoli già salvati sul dispositivo.',
+      url: '/offline/',
     },
     content,
-    posts
+    posts,
+    ctx
   );
   writeRouteHtml('/offline/', html);
 }
 
-function buildManifest() {
+function buildManifest(withBase) {
   const raw = fs.readFileSync(path.join(ROOT, 'manifest.webmanifest'), 'utf8');
   const manifest = JSON.parse(raw);
-  const rewrite = (val) =>
-    typeof val === 'string' ? withBase(val.replace(/^\/appunti(?=\/|$)/, '') || '/') : val;
 
-  manifest.id = rewrite(manifest.id);
-  manifest.start_url = rewrite(manifest.start_url);
-  manifest.scope = rewrite(manifest.scope);
+  manifest.id = withBase(manifest.id);
+  manifest.start_url = withBase(manifest.start_url);
+  manifest.scope = withBase(manifest.scope);
   if (Array.isArray(manifest.icons)) {
     manifest.icons = manifest.icons.map((icon) => ({
       ...icon,
-      src: rewrite(icon.src),
+      src: withBase(icon.src),
     }));
   }
 
@@ -443,8 +715,8 @@ function buildManifest() {
   );
 }
 
-function buildServiceWorker(posts) {
-  const version = formatVersion(new Date());
+function buildServiceWorker(posts, { withBase, buildDate }) {
+  const version = formatVersion(buildDate);
   const scope = withBase('/');
   const offlineUrl = withBase('/offline/');
   const pageUrls = [
@@ -545,7 +817,7 @@ self.addEventListener('fetch', function (event) {
 
 function copyDir(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(src, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
@@ -556,26 +828,38 @@ function copyDir(src, dest) {
   }
 }
 
-function main() {
-  fs.rmSync(OUT_DIR, { recursive: true, force: true });
+export function buildSite({ clean = false } = {}) {
+  const baseUrl = resolveBaseUrl();
+  const siteUrl = resolveSiteUrl();
+  const buildDate = resolveBuildDate();
+  const withBase = createBaseHelper(baseUrl);
+  const ctx = { baseUrl, siteUrl, buildDate, withBase };
+
+  if (clean) {
+    fs.rmSync(OUT_DIR, { recursive: true, force: true });
+  }
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
-  const posts = loadPosts();
-  buildHome(posts);
-  buildSeriesPage(posts);
-  buildInfoPage(posts);
-  buildOfflinePage(posts);
+  const posts = loadPosts(buildDate);
+  buildHome(posts, ctx);
+  buildSeriesPage(posts, ctx);
+  buildInfoPage(posts, ctx);
+  buildOfflinePage(posts, ctx);
 
   for (const post of posts) {
-    const html = renderLayout(post, post.content, posts);
+    const html = renderLayout(post, post.content, posts, ctx);
     writeRouteHtml(post.url, html);
   }
 
   copyDir(path.join(ROOT, 'assets'), path.join(OUT_DIR, 'assets'));
-  buildManifest();
-  buildServiceWorker(posts);
+  buildManifest(withBase);
+  buildServiceWorker(posts, ctx);
 
-  console.log(`Built Appunti into dist/ (${posts.length} posts, base="${BASE_URL || '/'}")`);
+  console.log(
+    `Built Appunti into dist/ (${posts.length} posts, base="${baseUrl || '/'}", epoch=${Math.floor(buildDate.getTime() / 1000)}${siteUrl ? `, site="${siteUrl}"` : ''})`
+  );
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  buildSite({ clean: true });
+}
